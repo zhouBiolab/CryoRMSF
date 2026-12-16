@@ -1,5 +1,4 @@
-"""A5 network and pooling. Module names match the published checkpoint."""
-from typing import Optional
+"""A5 network and pooling. Module names match the bundled checkpoint."""
 
 import numpy as np
 import torch
@@ -136,23 +135,12 @@ class StructCond(nn.Module):
 
 
 class UNetPP3D_DS(nn.Module):
-    def __init__(self, in_ch=2, base=8, dropout_p=0.30, up_drop=0.25, struct_feat_dim: Optional[int] = FEATURE_DIM):
-        """
-        struct_feat_dim: Number of residue features; None disables FiLM.
-        """
+    def __init__(self):
         super().__init__()
-        ch1, ch2, ch3, ch4, ch5 = base, base * 2, base * 4, base * 8, base * 16
-
-        self.use_cond = struct_feat_dim is not None
-        if self.use_cond:
-            # Share a FiLM module across blocks with the same channel count.
-            self.cond_ch1 = StructCond(struct_feat_dim, ch1)
-            self.cond_ch2 = StructCond(struct_feat_dim, ch2)
-            self.cond_ch3 = StructCond(struct_feat_dim, ch3)
-            self.cond_ch4 = StructCond(struct_feat_dim, ch4)
-            self.cond_ch5 = StructCond(struct_feat_dim, ch5)
-        else:
-            self.cond_ch1 = self.cond_ch2 = self.cond_ch3 = self.cond_ch4 = self.cond_ch5 = None
+        in_ch, dropout_p, up_drop = 2, 0.30, 0.25
+        ch1, ch2, ch3, ch4, ch5 = 8, 16, 32, 64, 128
+        for i, channels in enumerate((ch1, ch2, ch3, ch4, ch5), 1):
+            setattr(self, f"cond_ch{i}", StructCond(FEATURE_DIM, channels))
 
         # Encoder
         self.conv00 = conv_block(in_ch, ch1, dropout_p=dropout_p * 0.0)
@@ -185,6 +173,7 @@ class UNetPP3D_DS(nn.Module):
         # Fourth U-Net++ decoder column.
         self.up04 = UpTri(ch2, 4 * ch1, ch1, dropout_p=up_drop)  # x13 -> x04，skip: [x00, x01, x02, x03]
 
+        # Keep the training heads for strict checkpoint loading only.
         self.head01 = nn.Conv3d(ch1, 1, 1)
         self.head02 = nn.Conv3d(ch1, 1, 1)
         self.head03 = nn.Conv3d(ch1, 1, 1)
@@ -195,19 +184,10 @@ class UNetPP3D_DS(nn.Module):
             setattr(self, f"_enc_adapter{i}", EncoderAdapter3D(channels, r=16))
 
     def _apply_film(self, x, cond, struct_feat):
-        if (not self.use_cond) or (cond is None) or (struct_feat is None):
-            return x
         gamma, beta = cond(struct_feat)
         return x * (1.0 + 0.1 * gamma) + 0.1 * beta
 
-    def forward(self, x: torch.Tensor, struct_feat: Optional[torch.Tensor] = None):
-        """
-        x: (B, in_ch, D, H, W)
-        struct_feat: (B, F) residue features used for FiLM conditioning.
-        """
-        if self.use_cond:
-            assert struct_feat is not None, "Model is conditional but struct_feat is None."
-
+    def forward(self, x: torch.Tensor, struct_feat: torch.Tensor):
         # ----- Encoder -----
         x00 = self._enc_adapter0(self.conv00(x))
         x00 = self._apply_film(x00, self.cond_ch1, struct_feat)
@@ -255,25 +235,14 @@ class UNetPP3D_DS(nn.Module):
         x04 = self.up04(x13, torch.cat([x00, x01, x02, x03], dim=1))
         x04 = self._apply_film(x04, self.cond_ch1, struct_feat)
 
-        log01 = self.head01(x01)
-        log02 = self.head02(x02)
-        log03 = self.head03(x03)
-        log04 = self.head04(x04)
-        attn = F.softplus(self.attn_head(x04))
-        return (log01, log02, log03, log04), attn
+        return self.head04(x04), F.softplus(self.attn_head(x04))
 
 
-def pooled_prob_from_volumes(prob_vols, attn, center_ch, halo, patch_size):
-    s = halo
-    e = halo + patch_size
-    a = attn * center_ch + 1e-8
-    a_c = a[:, :, s:e, s:e, s:e]
-    a_w = a_c / (a_c.sum(dim=[2, 3, 4], keepdim=True) + 1e-8)
-    pooled = []
-    for pv in prob_vols:
-        pv_c = pv[:, :, s:e, s:e, s:e]
-        pooled.append((pv_c * a_w).sum(dim=[2, 3, 4]))  # (B,1)
-    return pooled
+def pool(volume, attention, center):
+    core = slice(HALO, HALO + PATCH_SIZE)
+    weights = (attention * center + 1e-8)[:, :, core, core, core]
+    weights = weights / (weights.sum(dim=(2, 3, 4), keepdim=True) + 1e-8)
+    return (volume[:, :, core, core, core] * weights).sum(dim=(2, 3, 4))
 
 
 def up_to_total(x, total_size):
@@ -281,7 +250,7 @@ def up_to_total(x, total_size):
                          mode="trilinear", align_corners=False)
 
 
-def center_gaussian(size: int = 16, sigma: float = 1.5):
+def center_gaussian(size: int = PATCH_SIZE, sigma: float = 1.5):
     z = np.arange(size, dtype=np.float32)
     zz, yy, xx = np.meshgrid(z, z, z, indexing="ij")
     c = (size - 1) / 2.0

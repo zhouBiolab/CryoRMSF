@@ -114,9 +114,10 @@ def pdb_to_volume(pdb_path: Path, resolution: float,
 
 def load_mrc_file(path: str):
     with mrcfile.open(path, permissive=True) as f:
-        voxel_size = float(f.voxel_size.x)
-        if voxel_size <= 0:
-            voxel_size = 1.0
+        spacing = np.array(f.voxel_size.tolist())
+        voxel_size = float(spacing[0])
+        if not np.isfinite(spacing).all() or voxel_size <= 0 or not np.allclose(spacing, voxel_size):
+            raise ValueError("Expected positive, isotropic voxel spacing")
         mapcrs = np.array([int(f.header.mapc), int(f.header.mapr), int(f.header.maps)])
         data   = f.data.copy().astype(np.float32)
         origin = np.array(f.header.origin.tolist(), dtype=np.float32)
@@ -124,6 +125,8 @@ def load_mrc_file(path: str):
                            int(f.header.nystart),
                            int(f.header.nzstart)], dtype=np.float32)
 
+    if sorted(mapcrs) != [1, 2, 3] or data.ndim != 3 or not np.isfinite(origin).all():
+        raise ValueError("Invalid map axes, dimensions or origin")
     sort = np.zeros(3, dtype=np.int64)
     for i in range(3):
         sort[mapcrs[i] - 1] = i
@@ -274,3 +277,18 @@ def bbox_from_pdb(pdb_path: str, origin: np.ndarray,
     if xmin >= xmax or ymin >= ymax or zmin >= zmax:
         return None
     return zmin, zmax, ymin, ymax, xmin, xmax
+
+
+def write_prepared(grid, apix, origin, pdb, path, use_pdb):
+    grid, apix, origin = preprocess_volume(grid, apix, origin, 1.5)
+    box = bbox_from_pdb(str(pdb), origin, apix, grid.shape) if use_pdb else None
+    if box is None:
+        box = bbox_from_density(grid, 0.0)
+    if box is None:
+        raise ValueError(f"Could not determine the density bounding box for {path}")
+    z0, z1, y0, y1, x0, x1 = apply_pad(box, 24, grid.shape)
+    new_origin = origin.copy()
+    new_origin[0] += x0 * apix
+    new_origin[1] += y0 * apix
+    new_origin[2] += z0 * apix
+    save_mrc_file(grid[z0:z1, y0:y1, x0:x1], apix, str(path), new_origin)

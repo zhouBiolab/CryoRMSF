@@ -1,19 +1,27 @@
 """Compute and save the ordered 54-dimensional A5 residue representation."""
 from __future__ import annotations
 
-import csv
 import math
 import warnings
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, Iterable, List, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
-from Bio.PDB import MMCIFParser, NeighborSearch, PDBParser
+from Bio.PDB import NeighborSearch, PDBParser
 from Bio.PDB.DSSP import DSSP
 
 
 AA_LIST = "ACDEFGHIKLMNPQRSTVWY"
+FEATURE_NAMES = [
+    "rsa", "rsa_valid", "hydro", "charge", "phi_deg", "psi_deg", "phi_sin", "phi_cos",
+    "psi_sin", "psi_cos", "phi_valid", "psi_valid", "ss3_H", "ss3_E", "ss3_C", "rel_pos",
+    "dist_to_n_norm", "dist_to_c_norm", "contact_count_6A", "contact_count_8A",
+    "contact_count_10A", "same_chain_contacts_8A", "other_chain_contacts_8A",
+    "mean_neighbor_dist_8A", "mean_neighbor_dist_10A", "usr_center_mean", "usr_center_std",
+    "usr_center_skew", "usr_centroid_mean", "usr_centroid_std", "usr_centroid_skew",
+    "usr_far_mean", "usr_far_std", "usr_far_skew",
+] + [f"aa_{aa}" for aa in AA_LIST]
 AA_TO_IDX = {aa: i for i, aa in enumerate(AA_LIST)}
 SS3_LIST = ["H", "E", "C"]
 SS3_TO_IDX = {x: i for i, x in enumerate(SS3_LIST)}
@@ -48,11 +56,6 @@ AA_CHARGE = {
     "R": 1.0,
     "H": 1.0,
 }
-
-
-_pdb_parser = PDBParser(QUIET=True)
-_cif_parser = MMCIFParser(QUIET=True)
-CA_LOOKUP_GLOBAL: Dict[Tuple[str, int, str], np.ndarray] = {}
 
 
 def aa_one_hot(aa: str) -> np.ndarray:
@@ -129,14 +132,6 @@ def scalar_with_valid(x) -> Tuple[float, float]:
     return float(x), 1.0
 
 
-def fill_value_for_npz(col_name: str) -> float:
-    if col_name.endswith("_valid"):
-        return 0.0
-    if col_name.endswith("_sin") or col_name.endswith("_cos"):
-        return 0.0
-    return 0.0
-
-
 def safe_mean(vals: Sequence[float]) -> float:
     return float(np.mean(vals)) if len(vals) > 0 else 0.0
 
@@ -191,31 +186,9 @@ def local_usr_features(center: np.ndarray, neigh_coords: np.ndarray) -> Dict[str
     }
 
 
-def parse_structure(struct_path: Path):
-    ext = struct_path.suffix.lower()
-    if ext in {".pdb", ".ent"}:
-        return _pdb_parser.get_structure("prot", str(struct_path))
-    if ext in {".cif", ".mmcif"}:
-        return _cif_parser.get_structure("prot", str(struct_path))
-
-    # Unknown extension: prefer PDB first, then CIF as a fallback.
-    try:
-        return _pdb_parser.get_structure("prot", str(struct_path))
-    except Exception:
-        return _cif_parser.get_structure("prot", str(struct_path))
-
-
-def infer_dssp_file_type(struct_path: Path) -> str:
-    ext = struct_path.suffix.lower()
-    if ext in {".cif", ".mmcif"}:
-        return "MMCIF"
-    return "PDB"
-
-
 def collect_ca_environment(model):
     ca_lookup: Dict[Tuple[str, int, str], np.ndarray] = {}
     ca_atoms = []
-    chain_residues = defaultdict(list)
     for chain in model:
         chain_id = str(chain.id).strip()
         for residue in chain:
@@ -227,19 +200,15 @@ def collect_ca_environment(model):
             key = (chain_id, int(resseq), str(icode or "").strip())
             ca_lookup[key] = residue["CA"].coord.astype(np.float32)
             ca_atoms.append(residue["CA"])
-            chain_residues[chain_id].append((int(resseq), str(icode or "").strip()))
-
-    for chain_id, residues in chain_residues.items():
-        residues.sort(key=lambda x: residue_sort_key(x[0], x[1]))
-
     ns = NeighborSearch(ca_atoms) if ca_atoms else None
-    return ca_lookup, chain_residues, ns
+    return ca_lookup, ns
 
 
 def compute_contact_features(
     key: Tuple[str, int, str],
     coord: np.ndarray | None,
     ns: NeighborSearch | None,
+    ca_lookup: dict,
 ) -> Dict[str, float]:
     out = {
         "contact_count_6A": 0.0,
@@ -276,16 +245,16 @@ def compute_contact_features(
     out["other_chain_contacts_8A"] = float(sum(1 for nb in n8 if nb[0] != chain_id))
 
     if len(n8) > 0:
-        d8 = [float(np.linalg.norm(coord - CA_LOOKUP_GLOBAL[nb])) for nb in n8 if nb in CA_LOOKUP_GLOBAL]
+        d8 = [float(np.linalg.norm(coord - ca_lookup[nb])) for nb in n8 if nb in ca_lookup]
         out["mean_neighbor_dist_8A"] = safe_mean(d8)
     if len(n10) > 0:
-        d10 = [float(np.linalg.norm(coord - CA_LOOKUP_GLOBAL[nb])) for nb in n10 if nb in CA_LOOKUP_GLOBAL]
+        d10 = [float(np.linalg.norm(coord - ca_lookup[nb])) for nb in n10 if nb in ca_lookup]
         out["mean_neighbor_dist_10A"] = safe_mean(d10)
     return out
 
 
-def compute_residue_features_for_struct(struct_path: Path, dssp_exe: str = "mkdssp"):
-    structure = parse_structure(struct_path)
+def write_features(struct_path: Path, output: Path, dssp_exe: str):
+    structure = PDBParser(QUIET=True).get_structure("prot", str(struct_path))
     model = list(structure)[0]
     with warnings.catch_warnings():
         warnings.filterwarnings(
@@ -298,72 +267,21 @@ def compute_residue_features_for_struct(struct_path: Path, dssp_exe: str = "mkds
             model,
             str(struct_path),
             dssp=dssp_exe,
-            file_type=infer_dssp_file_type(struct_path),
+            file_type="PDB",
         )
 
-    global CA_LOOKUP_GLOBAL
-    ca_lookup, chain_residues, ns = collect_ca_environment(model)
-    CA_LOOKUP_GLOBAL = ca_lookup
-
-    header = [
-        "pdb_id",
-        "chain",
-        "resseq",
-        "icode",
-        "aa1",
-        "ss_raw",
-        "ss3",
-        "rsa",
-        "rsa_valid",
-        "hydro",
-        "charge",
-        "phi_deg",
-        "psi_deg",
-        "phi_sin",
-        "phi_cos",
-        "psi_sin",
-        "psi_cos",
-        "phi_valid",
-        "psi_valid",
-        "ss3_H",
-        "ss3_E",
-        "ss3_C",
-        "rel_pos",
-        "dist_to_n_norm",
-        "dist_to_c_norm",
-        "contact_count_6A",
-        "contact_count_8A",
-        "contact_count_10A",
-        "same_chain_contacts_8A",
-        "other_chain_contacts_8A",
-        "mean_neighbor_dist_8A",
-        "mean_neighbor_dist_10A",
-        "usr_center_mean",
-        "usr_center_std",
-        "usr_center_skew",
-        "usr_centroid_mean",
-        "usr_centroid_std",
-        "usr_centroid_skew",
-        "usr_far_mean",
-        "usr_far_std",
-        "usr_far_skew",
-    ]
-    header.extend([f"aa_{aa}" for aa in AA_LIST])
-
-    pdb_id = struct_path.stem
+    ca_lookup, ns = collect_ca_environment(model)
+    keys = []
     rows: List[List] = []
 
-    dssp_keys = []
-    for chain_id, res_id in dssp.keys():
-        resseq = int(res_id[1])
-        icode = str(res_id[2] or "").strip()
-        dssp_keys.append((str(chain_id).strip(), resseq, icode))
-
     chain_to_keys = defaultdict(list)
-    for key in dssp_keys:
-        chain_to_keys[key[0]].append((key[1], key[2]))
-    for chain_id in list(chain_to_keys.keys()):
-        chain_to_keys[chain_id].sort(key=lambda x: residue_sort_key(x[0], x[1]))
+    for chain_id, (_, resseq, icode) in dssp.keys():
+        chain_to_keys[chain_id.strip()].append((int(resseq), icode.strip()))
+    positions = {}
+    for chain_id, residues in chain_to_keys.items():
+        residues.sort(key=lambda pair: residue_sort_key(*pair))
+        for pos, (resseq, icode) in enumerate(residues):
+            positions[chain_id, resseq, icode] = (pos, len(residues))
 
     for chain_id, res_id in dssp.keys():
         dssp_data = dssp[(chain_id, res_id)]
@@ -384,19 +302,13 @@ def compute_residue_features_for_struct(struct_path: Path, dssp_exe: str = "mkds
         aa_oh = aa_one_hot(aa1)
         ss3_oh = ss3_one_hot(ss3)
 
-        chain_keys = chain_to_keys.get(chain_id, [(resseq, icode)])
-        pos = 0
-        for i, k in enumerate(chain_keys):
-            if k == (resseq, icode):
-                pos = i
-                break
-        denom = max(len(chain_keys) - 1, 1)
-        rel_pos = float(pos / denom) if len(chain_keys) > 1 else 0.0
-        dist_to_n_norm = float(pos / denom) if len(chain_keys) > 1 else 0.0
-        dist_to_c_norm = float((len(chain_keys) - 1 - pos) / denom) if len(chain_keys) > 1 else 0.0
+        pos, length = positions[key]
+        denom = max(length - 1, 1)
+        rel_pos = pos / denom
+        dist_to_c_norm = (length - 1 - pos) / denom
 
         coord = ca_lookup.get(key)
-        contact_feat = compute_contact_features(key, coord, ns)
+        contact_feat = compute_contact_features(key, coord, ns, ca_lookup)
         if coord is not None and ns is not None:
             usr_res = ns.search(coord, 10.0, level="R")
             usr_coords = []
@@ -410,14 +322,8 @@ def compute_residue_features_for_struct(struct_path: Path, dssp_exe: str = "mkds
         else:
             usr_feat = local_usr_features(np.zeros(3, dtype=np.float32), np.zeros((0, 3), dtype=np.float32))
 
+        keys.append(key)
         row = [
-            pdb_id,
-            chain_id,
-            resseq,
-            icode,
-            aa1,
-            ss_raw,
-            ss3,
             rsa,
             rsa_valid,
             hydro,
@@ -434,7 +340,7 @@ def compute_residue_features_for_struct(struct_path: Path, dssp_exe: str = "mkds
             float(ss3_oh[1]),
             float(ss3_oh[2]),
             rel_pos,
-            dist_to_n_norm,
+            rel_pos,  # The checkpoint uses both rel_pos and dist_to_n_norm.
             dist_to_c_norm,
             contact_feat["contact_count_6A"],
             contact_feat["contact_count_8A"],
@@ -456,71 +362,10 @@ def compute_residue_features_for_struct(struct_path: Path, dssp_exe: str = "mkds
         row.extend(aa_oh.tolist())
         rows.append(row)
 
-    return header, rows
-
-
-def csv_rows_to_npz(header: List[str], rows: List[List], npz_path: Path) -> None:
     if not rows:
-        raise RuntimeError("No residue rows to save.")
-
-    meta_cols = ["pdb_id", "chain", "resseq", "icode", "aa1", "ss_raw", "ss3"]
-    numeric_cols = [c for c in header if c not in meta_cols]
-    col_idx = {c: i for i, c in enumerate(header)}
-
-    chain = np.asarray([str(r[col_idx["chain"]]).strip() for r in rows], dtype=str)
-    resseq = np.asarray([int(r[col_idx["resseq"]]) for r in rows], dtype=np.int32)
-    icode = np.asarray([str(r[col_idx["icode"]]).strip() for r in rows], dtype=str)
-    aa1 = np.asarray([str(r[col_idx["aa1"]]).strip() for r in rows], dtype=str)
-    ss3 = np.asarray([str(r[col_idx["ss3"]]).strip() for r in rows], dtype=str)
-
-    feat_matrix = []
-    for r in rows:
-        vals = []
-        for c in numeric_cols:
-            x = safe_float(r[col_idx[c]], default=np.nan)
-            if not np.isfinite(x):
-                x = fill_value_for_npz(c)
-            vals.append(float(x))
-        feat_matrix.append(vals)
-    feat = np.asarray(feat_matrix, dtype=np.float32)
-
-    payload = {
-        "chain": chain,
-        "resseq": resseq,
-        "icode": icode,
-        "aa1": aa1,
-        "ss3": ss3,
-        "feat": feat,
-        "feat_names": np.asarray(numeric_cols, dtype=str),
-    }
-
-    for c in numeric_cols:
-        payload[c] = np.asarray([safe_float(r[col_idx[c]], default=np.nan) for r in rows], dtype=np.float32)
-
-    np.savez_compressed(npz_path, **payload)
-
-
-def write_csv(header: List[str], rows: List[List], out_csv: Path) -> None:
-    out_csv.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_csv, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.writer(f)
-        writer.writerow(header)
-        writer.writerows(rows)
-
-
-def process_one_structure(struct_path: Path, out_dir: Path, dssp_exe: str, overwrite: bool = False):
-    base = struct_path.stem
-    out_csv = out_dir / f"{base}_feat.csv"
-    out_npz = out_dir / f"{base}.npz"
-
-    if not overwrite and out_csv.exists() and out_npz.exists():
-        return False, 0
-
-    header, rows = compute_residue_features_for_struct(struct_path, dssp_exe=dssp_exe)
-    if not rows:
-        raise RuntimeError("No residues were produced from DSSP parsing.")
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    write_csv(header, rows, out_csv)
-    csv_rows_to_npz(header, rows, out_npz)
-    return True, len(rows)
+        raise ValueError("DSSP produced no residues")
+    chain, resseq, icode = zip(*keys)
+    feat = np.asarray(rows, dtype=np.float32)
+    feat[~np.isfinite(feat)] = 0
+    np.savez_compressed(output, chain=chain, resseq=np.asarray(resseq, dtype=np.int32),
+                        icode=icode, feat=feat, feat_names=FEATURE_NAMES)

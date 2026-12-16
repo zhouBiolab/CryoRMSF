@@ -1,58 +1,54 @@
 # CryoRMSF
 
-Predicting protein flexibility from cryo-EM density maps with a dynamic density prior
-
-[Overview](#overview) · [Installation](#installation) · [Data](#data) · [Usage](#usage) · [Results](#results) · [Contact](#contact)
-
-## Overview
-
-CryoRMSF predicts residue-level RMSF from a cryo-EM map and its aligned PDB model. This repository provides the inference code, A5 weights, and an example. RMSF labels and MD trajectories are not needed for prediction.
+Predict residue-level root mean square fluctuation (RMSF) from a cryo-EM
+density map and a fitted protein model. This inference package contains one
+model (A5), its weights and a prepared 11YZ example. No MD labels are needed.
 
 ## Installation
 
-Use Linux and Python 3.10. The commands below install the CPU build:
+Use Python 3.10 in a fresh environment. For CPU inference:
 
 ```bash
-python3.10 -m venv .venv
-source .venv/bin/activate
 python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
 python -m pip install -r requirements.txt
 ```
 
-Raw-map preprocessing also needs [mkdssp](https://github.com/PDB-REDO/dssp) on your PATH (tested with 4.5.7).
+Only raw-map processing requires [mkdssp](https://github.com/PDB-REDO/dssp)
+(tested with 4.5.7). Activate its environment so that mkdssp can find its
+libcifpp dictionaries. Use --dssp to specify a different executable path.
 
-## Data
+## Run the prepared example
 
-- [Test samples](data/test_samples.csv): 63 structures, with [PDB](https://www.rcsb.org/) and [EMDB](https://www.ebi.ac.uk/emdb/) accessions.
-- [11YZ example](examples/11YZ/): PDB, prepared density maps and residue features.
-- The full benchmark and ablation tables are in the separate `CryoRMSF_Supplementary_Data.zip` archive. A public link has not yet been assigned.
-
-## Usage
-
-Run the bundled 11YZ example without DSSP:
+Run from the repository root. Use a new output path for each run.
 
 ```bash
-mkdir -p outputs
-OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python predict.py --device cpu \
-  --pdb examples/11YZ/11YZ.pdb --sim examples/11YZ/sim.mrc \
-  --exp examples/11YZ/exp.mrc --features examples/11YZ/features/11YZ/11YZ.npz \
-  --ckpt weights/cryormsf_a5.pth --output outputs/11YZ_predictions.csv
+python predict.py --device cpu --pdb examples/11YZ/11YZ.pdb --sim examples/11YZ/sim.mrc --exp examples/11YZ/exp.mrc --features examples/11YZ/features.npz --output outputs/11YZ.csv
+python tests/check_11yz.py outputs/11YZ.csv
 ```
 
-Or download the [primary volume for EMD-76206](https://www.ebi.ac.uk/emdb/EMD-76206) and place the decompressed map at `inputs/emd_76206.map`. Supply an already aligned PDB and the reported map resolution in Å.
+The reference CSV contains 1,880 predictions from the original A5 CPU
+implementation (batch size 32, four CPU threads). The check compares residue
+keys in order and both numeric columns with absolute tolerance 1e-5.
+Hardware and math libraries may affect floating-point results.
+
+## Predict from an experimental map
+
+Supply an aligned, single-model PDB, an isotropic MRC/CCP4 map and its
+resolution in angstroms. CryoRMSF does not fit the structure into the map.
+For 11YZ, decompress the [EMD-76206 primary volume](https://www.ebi.ac.uk/emdb/EMD-76206)
+to inputs/emd_76206.map and choose a new output directory.
 
 ```bash
-OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 python predict.py raw --device cpu \
-  --pdb examples/11YZ/11YZ.pdb --experimental-map inputs/emd_76206.map \
-  --resolution 2.77 --output-dir outputs/11YZ_raw
+python predict.py raw --device cpu --pdb examples/11YZ/11YZ.pdb --experimental-map inputs/emd_76206.map --resolution 2.77 --output-dir outputs/11YZ_raw
 ```
 
-## Results
+This writes predictions.csv and the generated inputs under prepared/.
+Regenerating features and maps can introduce small numerical differences
+from the bundled prepared example. The regression check targets the bundled inputs.
 
-- Manuscript cases: [8U1L](results/8U1L/), [8I4V](results/8I4V/), [8WFZ](results/8WFZ/), and [11YZ](results/11YZ/).
-- Each folder contains `residue_rmsf.csv` (MD reference and predicted RMSF in Å) and `metrics.csv` (whole-structure scores). For the 8WFZ chain-D plot, select chain D in the residue table.
+## Output
 
-## Contact
-
-Use GitHub Issues for questions or bug reports once the repository is public.
-Release terms for the code, weights, and data have not yet been assigned.
+Each row identifies a residue by PDB, chain, residue number and insertion code.
+The network predicts log10(1 + RMSF). The pred_rmsf_angstrom column contains
+max(0, 10^pred_log10 - 1) in angstroms. Only residues with features are scored.
+The 63 benchmark accessions are listed in [test_samples.csv](data/test_samples.csv).

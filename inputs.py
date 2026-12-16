@@ -8,7 +8,8 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from model.network import FEATURE_DIM, HALO, PATCH_SIZE
+from features import FEATURE_NAMES
+from network import FEATURE_DIM, HALO, PATCH_SIZE
 
 
 def xyz_to_ijk(xyz: np.ndarray, origin: np.ndarray, apix: float):
@@ -18,7 +19,6 @@ def xyz_to_ijk(xyz: np.ndarray, origin: np.ndarray, apix: float):
 
 def crop_with_halo(vol: np.ndarray, center_ijk: Tuple[int, int, int], size: int, halo: int):
     i0, j0, k0 = center_ijk
-    total = size + 2 * halo
     half = size // 2
     xs = np.arange(i0 - (half + halo), i0 + (half + halo))
     ys = np.arange(j0 - (half + halo), j0 + (half + halo))
@@ -26,13 +26,7 @@ def crop_with_halo(vol: np.ndarray, center_ijk: Tuple[int, int, int], size: int,
     xs = np.clip(xs, 0, vol.shape[2] - 1)
     ys = np.clip(ys, 0, vol.shape[1] - 1)
     zs = np.clip(zs, 0, vol.shape[0] - 1)
-    cube = vol[np.ix_(zs, ys, xs)]
-    if cube.shape != (total, total, total):
-        padz = total - cube.shape[0]
-        pady = total - cube.shape[1]
-        padx = total - cube.shape[2]
-        cube = np.pad(cube, ((0, padz), (0, pady), (0, padx)), mode="edge")
-    return cube
+    return vol[np.ix_(zs, ys, xs)]
 
 
 def load_pdb_ca_dict(pdb_path: Path) -> Dict[Tuple[str, int, str], np.ndarray]:
@@ -48,7 +42,7 @@ def load_pdb_ca_dict(pdb_path: Path) -> Dict[Tuple[str, int, str], np.ndarray]:
                 continue
             icode = (icode or "").strip()
             if "CA" in res:
-                d[(ch.id, int(resseq), icode)] = res["CA"].get_coord().astype(np.float32)
+                d[(ch.id.strip(), int(resseq), icode)] = res["CA"].get_coord().astype(np.float32)
     return d
 
 
@@ -71,6 +65,8 @@ class ResiduePatches(Dataset):
 
     def __init__(self, pdb: Path, sim: Path, exp: Path, features: Path):
         with np.load(features, allow_pickle=False) as data:
+            if not np.array_equal(data["feat_names"], FEATURE_NAMES):
+                raise ValueError("Unexpected feature names or column order")
             columns = (data["chain"], data["resseq"], data["icode"])
             self.features = np.asarray(data["feat"], dtype=np.float32)
         if len({len(col) for col in columns}) != 1 or any(col.ndim != 1 for col in columns):
@@ -83,8 +79,17 @@ class ResiduePatches(Dataset):
         ca = load_pdb_ca_dict(pdb)
         if missing := set(self.keys) - set(ca):
             raise ValueError(f"{len(missing)} feature residues have no matching C-alpha in the PDB")
+        if len(ca) != len(self.keys):
+            print(f"Excluded {len(ca) - len(self.keys)} C-alpha residues without features")
         self.coords = [ca[k] for k in self.keys]
-        self.maps = (read_prepared_map(sim), read_prepared_map(exp))
+        self.maps = []
+        for path in (sim, exp):
+            volume, origin, apix = read_prepared_map(path)
+            centers = np.rint((np.asarray(self.coords) - origin) / apix)
+            inside = (centers >= 0) & (centers < volume.shape[::-1])
+            if not inside.all():
+                raise ValueError(f"C-alpha centers outside {path}. Check PDB/map alignment")
+            self.maps.append((volume, origin, apix))
 
     def __len__(self):
         return len(self.keys)
