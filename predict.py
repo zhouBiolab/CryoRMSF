@@ -14,10 +14,40 @@ from network import HALO, PATCH_SIZE, PATCH_WIDTH, center_gaussian, load_a5
 from network import pool, up_to_total
 
 
+def mapped_pdb(pdb, rows):
+    values = {}
+    for _, chain, resseq, icode, _, rmsf in rows:
+        value = f"{rmsf:6.2f}"
+        if len(value) != 6:
+            raise ValueError(f"Predicted RMSF does not fit the PDB B-factor field: {rmsf}")
+        values[chain, resseq, icode] = value.encode("ascii")
+    mapped, unscored, lines = set(), set(), []
+    for line in pdb.read_bytes().splitlines(keepends=True):
+        if line.startswith(b"ATOM  "):
+            key = (line[21:22].decode("ascii").strip(), int(line[22:26]),
+                   line[26:27].decode("ascii").strip())
+            if key in values:
+                if len(line.rstrip(b"\r\n")) < 66:
+                    raise ValueError(f"Missing B-factor field for PDB residue {key!r}")
+                line = line[:60] + values[key] + line[66:]
+                mapped.add(key)
+            else:
+                unscored.add(key)
+        lines.append(line)
+    if missing := values.keys() - mapped:
+        raise ValueError(f"No PDB ATOM records for {len(missing)} scored residues")
+    return b"".join(lines), len(mapped), len(unscored)
+
+
 @torch.inference_mode()
-def run(pdb, sim, exp, features, output, ckpt, batch_size, device):
+def run(pdb, sim, exp, features, output, ckpt, batch_size, device, output_pdb=None):
     if output.exists():
         raise FileExistsError(output)
+    if output_pdb is not None:
+        if output_pdb.resolve() == output.resolve():
+            raise ValueError("CSV and PDB outputs must be different files")
+        if output_pdb.exists():
+            raise FileExistsError(output_pdb)
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
     dataset = ResiduePatches(pdb, sim, exp, features)
@@ -41,12 +71,20 @@ def run(pdb, sim, exp, features, output, ckpt, batch_size, device):
             rows.append((pdb.stem, *dataset.keys[i], log_value, rmsf))
     if [row[1:4] for row in rows] != dataset.keys:
         raise RuntimeError("Unexpected change in residue identities or order")
+    if output_pdb is not None:
+        pdb_bytes, n_mapped, n_unscored = mapped_pdb(pdb, rows)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["pdb", "chain", "resseq", "icode", "pred_log10", "pred_rmsf_angstrom"])
         writer.writerows(rows)
     print(f"Wrote {len(rows)} predictions. No RMSF labels were read.")
+    if output_pdb is not None:
+        output_pdb.parent.mkdir(parents=True, exist_ok=True)
+        with output_pdb.open("xb") as handle:
+            handle.write(pdb_bytes)
+        print(f"Wrote {output_pdb}: {n_mapped} residues mapped; "
+              f"original B-factors retained for {n_unscored} unscored ATOM residues.")
 
 
 def prepare(args):
@@ -85,6 +123,8 @@ def main():
         for name in ("sim", "exp", "features", "output"):
             parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--pdb", type=Path, required=True)
+    parser.add_argument("--output-pdb", type=Path,
+                        help="Write optional PDB copy with predicted RMSF (Å) in B-factor fields")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--ckpt", type=Path,
@@ -93,7 +133,7 @@ def main():
     if not args.ckpt.is_file() or args.batch_size < 1:
         parser.error("Provide an existing checkpoint and a positive batch size")
     inputs = prepare(args) if raw else (args.sim, args.exp, args.features, args.output)
-    run(args.pdb, *inputs, args.ckpt, args.batch_size, args.device)
+    run(args.pdb, *inputs, args.ckpt, args.batch_size, args.device, args.output_pdb)
 
 
 if __name__ == "__main__":

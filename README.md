@@ -52,3 +52,13 @@ Each row identifies a residue by PDB, chain, residue number and insertion code.
 The network predicts log10(1 + RMSF). The pred_rmsf_angstrom column contains
 max(0, 10^pred_log10 - 1) in angstroms. Only residues with features are scored.
 The 63 benchmark accessions are listed in [test_samples.csv](data/test_samples.csv).
+
+Add `--output-pdb outputs/11YZ_rmsf.pdb` to either prediction command to also
+export a structure for coloring by B-factor in PyMOL or ChimeraX. The output
+is a copy of the input PDB. Each scored residue's predicted RMSF (Å) is written
+to the B-factor field of all its `ATOM` records, matched by chain, residue number,
+and insertion code. These values are **not experimental B-factors**. Unscored
+residues and `HETATM` records retain their original B-factors; use the CSV to
+identify scored residues when coloring partially scored structures. The PDB
+stores values to two decimal places; use the unchanged CSV for quantitative
+analysis. Use a new path distinct from the CSV for each PDB output.
